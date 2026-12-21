@@ -21,7 +21,13 @@ class LatestFrame:
     def __init__(self, cap):
         self.cap, self.frame, self.ok = cap, None, True
         self.cond = threading.Condition()
-        threading.Thread(target=self._run, daemon=True).start()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        # cap.read() on the thread must finish before cap.release(): VideoCapture isn't thread-safe
+        self.ok = False
+        self.thread.join(timeout=2)
 
     def _run(self):
         while self.ok:
@@ -125,6 +131,8 @@ def main():
 
     if args.video:
         print(f"Final count: {counter.count} / {rakah.TARGET}")
+    else:
+        source.stop()
     cap.release()
     cv2.destroyAllWindows()
 
