@@ -1,5 +1,7 @@
 """Camera + window for the rakah counter. Usage: python app.py [--video file.mp4]"""
 import argparse
+import contextlib
+import os
 import sys
 import threading
 import time
@@ -13,6 +15,25 @@ import rakah
 MODEL = Path(__file__).parent / "models" / "pose_landmarker_full.task"
 CONNECTIONS = [(c.start, c.end) for c in mp.tasks.vision.PoseLandmarksConnections.POSE_LANDMARKS]
 WINDOW = "Rakah Counter"
+FRAME_TIMEOUT_S = 15  # longer than OpenCV's own 10 s V4L2 timeout
+
+if sys.platform == "linux":
+    # OpenCV's bundled Qt only has the X11 plugin; without this it complains on Wayland
+    os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+
+
+@contextlib.contextmanager
+def quiet_native_stderr():
+    """Hides MediaPipe's C++ startup log spam, which ignores the log-level settings."""
+    sys.stderr.flush()
+    saved, null = os.dup(2), os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(null, 2)
+        yield
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+        os.close(null)
 
 
 class LatestFrame:
@@ -26,19 +47,20 @@ class LatestFrame:
 
     def stop(self):
         # cap.read() on the thread must finish before cap.release(): VideoCapture isn't thread-safe
-        self.ok = False
+        with self.cond:
+            self.ok = False
         self.thread.join(timeout=2)
 
     def _run(self):
         while self.ok:
             ok, frame = self.cap.read()
             with self.cond:
-                self.ok, self.frame = ok, frame
+                self.ok, self.frame = self.ok and ok, frame  # never undo stop()
                 self.cond.notify()
 
     def read(self):
         with self.cond:
-            self.cond.wait_for(lambda: self.frame is not None or not self.ok)
+            self.cond.wait_for(lambda: self.frame is not None or not self.ok, timeout=FRAME_TIMEOUT_S)
             frame, self.frame = self.frame, None
             return frame is not None, frame
 
@@ -76,16 +98,17 @@ def draw(frame, landmarks, counter, posture, body_visible):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--video", help="video file to use instead of the webcam")
-    ap.add_argument("--camera", type=int, default=0, help="webcam index (default 0 = /dev/video0)")
+    ap.add_argument("--camera", type=int, default=0, help="webcam number (default 0, try 1 or 2 if it is the wrong camera)")
     args = ap.parse_args()
 
     if not MODEL.is_file():
-        sys.exit(f"Model not found: {MODEL}\nDownload pose_landmarker_full.task into models/ (see README).")
+        sys.exit(f"Model not found: {MODEL}\nRun `git pull`, or download it as described in the README.")
     try:
-        landmarker = mp.tasks.vision.PoseLandmarker.create_from_options(mp.tasks.vision.PoseLandmarkerOptions(
-            base_options=mp.tasks.BaseOptions(model_asset_path=str(MODEL),
-                                              delegate=mp.tasks.BaseOptions.Delegate.CPU),
-            running_mode=mp.tasks.vision.RunningMode.VIDEO, num_poses=1))
+        with quiet_native_stderr():
+            landmarker = mp.tasks.vision.PoseLandmarker.create_from_options(mp.tasks.vision.PoseLandmarkerOptions(
+                base_options=mp.tasks.BaseOptions(model_asset_path=str(MODEL),
+                                                  delegate=mp.tasks.BaseOptions.Delegate.CPU),
+                running_mode=mp.tasks.vision.RunningMode.VIDEO, num_poses=1))
     except Exception as e:
         sys.exit(f"Could not load the pose model {MODEL}: {e}")
 
@@ -95,20 +118,20 @@ def main():
             sys.exit(f"Could not open video: {args.video}")
         source = cap
     else:
-        cap = cv2.VideoCapture(args.camera, cv2.CAP_V4L2)
+        cap = cv2.VideoCapture(args.camera, cv2.CAP_V4L2 if sys.platform == "linux" else cv2.CAP_ANY)
         if not cap.isOpened():
-            sys.exit(f"Could not open camera /dev/video{args.camera}. Is it connected and not used by another app?")
+            sys.exit(f"Could not open camera {args.camera}. Close other apps that use it (Discord, Zoom, a browser tab), "
+                     "allow camera access for your terminal, or try another one with --camera 1.")
         source = LatestFrame(cap)
 
-    counter = rakah.RakahCounter()
+    counter, camera_failed = rakah.RakahCounter(), False
     start, last_ms = time.monotonic(), -1
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     with landmarker:
         while True:
             ok, frame = source.read()
             if not ok:
-                if not args.video:
-                    print("Camera stopped delivering frames.", file=sys.stderr)
+                camera_failed = not args.video
                 break
             # The video's own timestamps for files, the clock for the webcam.
             ms = int(cap.get(cv2.CAP_PROP_POS_MSEC)) if args.video else int((time.monotonic() - start) * 1000)
@@ -135,7 +158,12 @@ def main():
         source.stop()
     cap.release()
     cv2.destroyAllWindows()
+    if camera_failed:
+        sys.exit("The camera sent no picture. Close other apps that use it, or try another one with --camera 1.")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 
 import pytest
@@ -98,6 +99,20 @@ def test_reset_then_count_again():
     f.c.reset()
     assert (f.c.count, f.c.state, f.c.warning) == (0, rakah.WAIT_STANDING, None)
     assert f.run((STANDING, 1), *rakah_until_second_sujud(), (SITTING, 1)) == 1
+
+
+def test_stop_ends_camera_thread():
+    app = pytest.importorskip("app")
+
+    class Camera:
+        def read(self):
+            time.sleep(0.03)
+            return True, "frame"
+
+    source = app.LatestFrame(Camera())
+    assert source.read() == (True, "frame")
+    source.stop()  # called while the thread is inside read()
+    assert not source.thread.is_alive()
 
 
 # --- 8: reference image crops through the real pose model ---
